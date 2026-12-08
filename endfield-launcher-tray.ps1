@@ -58,6 +58,7 @@ public static class LauncherWin {
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
@@ -78,8 +79,41 @@ public static class LauncherWin {
         }, IntPtr.Zero);
         return best;
     }
+    // The hidden window that receives the launcher's tray icon clicks
+    public static IntPtr FindTray(uint pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, l) => {
+            uint p; GetWindowThreadProcessId(h, out p);
+            if (p == pid) {
+                var sb = new StringBuilder(256); GetClassName(h, sb, 256);
+                if (sb.ToString().EndsWith("TrayIconMessageWindowClass")) { found = h; return false; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
 }
 '@
+
+# Opens a launcher that is sitting in the tray, the same way a click on its
+# tray icon does: Qt's tray icon window gets WM_APP+101 with NIN_SELECT
+# (single click), or WM_LBUTTONDBLCLK if the single click did not open it.
+function Show-LauncherFromTray($root) {
+    foreach ($p in Get-LauncherProcesses $root) {
+        if ([LauncherWin]::FindMain([uint32]$p.Id, $LauncherWindowTitle) -ne [IntPtr]::Zero) { continue }
+        $tray = [LauncherWin]::FindTray([uint32]$p.Id)
+        if ($tray -eq [IntPtr]::Zero) { Write-Log 'Launcher is running but has no window or tray icon.'; continue }
+        foreach ($click in 0x0400, 0x0203) {   # NIN_SELECT, WM_LBUTTONDBLCLK
+            [void][LauncherWin]::PostMessage($tray, 0x8065, [IntPtr]::Zero, [IntPtr]$click)
+            Start-Sleep -Seconds 2
+            if ([LauncherWin]::FindMain([uint32]$p.Id, $LauncherWindowTitle) -ne [IntPtr]::Zero) {
+                Write-Log 'Opened the launcher from the tray.'
+                return
+            }
+        }
+        Write-Log 'Could not open the launcher from the tray. Click its tray icon to open it.'
+    }
+}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
@@ -97,8 +131,16 @@ if (-not $root) {
 # Start the launcher through ShellExecute with an explicit "normal window"
 # show state. Otherwise the hidden state of this PowerShell window is passed
 # down through Launcher.exe to Games.exe and the launcher stays invisible.
-Write-Log "Starting launcher from $root"
+$alreadyRunning = [bool](Get-LauncherProcesses $root)
+Write-Log "Starting launcher from $root (already running: $alreadyRunning)"
 Start-Process -FilePath (Join-Path $root 'Launcher.exe') -ArgumentList '--game=endfield' -WorkingDirectory $root -Verb Open -WindowStyle Normal
+
+# A launcher that is already in the tray does not come back when Launcher.exe
+# is run again, so open it from the tray ourselves.
+if ($alreadyRunning) {
+    Start-Sleep -Seconds 2
+    Show-LauncherFromTray $root
+}
 
 $start = Get-Date
 $lastLauncherSeen = Get-Date
